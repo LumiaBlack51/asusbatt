@@ -4,6 +4,9 @@ After=systemd-udev-trigger.service
 
 [Service]
 Type=oneshot
+RuntimeDirectory=asusbatt
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/local/bin/asusbatt reapply
 TimeoutStartSec=25
 TimeoutStopSec=5

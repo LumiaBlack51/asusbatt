@@ -55,3 +55,27 @@ To keep the saved/default mode across reboot, enable boot persistence once:
 ```bash
 asusbatt enable-boot
 ```
+
+## System backend and 0.2.0 update
+
+The installed CLI uses the root-owned `/usr/local/bin/asusbatt` backend when
+available. Install or update that component with `sudo bash system/install.sh`.
+The installer preserves the saved limit and makes a backup under
+`/var/backups/asusbatt/`. Install the Python CLI with
+`python3 -m pip install --user --no-build-isolation --no-deps .`.
+
+Boot persistence requires this backend; the Python implementation no longer
+generates a service containing a fixed snapshot of the current limit. Both boot
+and resume reapplication read the latest saved state and temporary deadline.
+
+`disable-boot` now ends a temporary override and restores its saved limit before
+stopping automatic reapplication. The backend stores its lock in a root-only
+`/run/asusbatt/` directory. Each automatic apply records the battery percentage,
+status, power, energy and full-charge estimate in the system journal. Sustained
+charging more than two percentage points above the limit emits a warning after
+two observations at least thirty seconds apart. `status` also shows the last
+systemd apply result and any currently observed over-limit charging.
+
+The ASUS driver exposes a cached threshold, not a hardware measurement of limit
+enforcement. These checks detect suspicious behavior; they cannot force faulty
+firmware to obey the limit or discharge a battery already above it.

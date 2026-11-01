@@ -6,6 +6,7 @@ from pathlib import Path
 from datetime import UTC
 
 from asusbatt.app import App, AsusBattError, DEFAULT_LIMIT, parse_time
+from asusbatt import __version__
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -13,6 +14,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="asusbatt",
         description="Manage ASUS laptop battery charge thresholds from the command line.",
     )
+    parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("status", help="Show the current battery threshold and saved mode.")

@@ -425,90 +425,37 @@ class BootPersistence:
         return self.systemd_system_dir / BOOT_SERVICE_NAME
 
     def service_enabled(self) -> bool:
-        return self.service_path.exists()
+        systemctl = resolve_binary("systemctl")
+        if not systemctl:
+            return False
+        result = subprocess.run(
+            [systemctl, "is-enabled", "--quiet", BOOT_SERVICE_NAME],
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode == 0
+
+    def _system_backend(self) -> str:
+        backend = Path("/usr/local/bin/asusbatt")
+        try:
+            metadata = backend.stat()
+        except OSError as exc:
+            raise AsusBattError("Install the asusbatt system backend before enabling boot persistence.") from exc
+        if not backend.is_file() or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+            raise AsusBattError("The asusbatt system backend must be a root-owned file that other users cannot modify.")
+        return str(backend)
 
     def enable(self) -> Path:
-        if not resolve_binary("systemctl"):
-            raise AsusBattError("systemctl was not found. Boot persistence requires systemd.")
-
-        state = self.state_store.load()
-        threshold_files = self.threshold_manager.threshold_files()
-        limit = desired_limit_for_state(state)
-        script = build_retrying_restore_script(limit, threshold_files)
-        content = self._service_content(script)
-
-        self._write_service_file(content)
-        self._run_systemctl(["daemon-reload"])
-        self._run_systemctl(["enable", BOOT_SERVICE_NAME])
-        return self.service_path
+        # A root-owned backend reads the latest saved state on every boot and
+        # resume. Never freeze a temporary 100% override into a unit file.
+        result = run_privileged([self._system_backend(), "enable-boot"], check=False)
+        if result.returncode != 0:
+            raise AsusBattError("Failed to enable automatic reapplication with the system backend.")
+        return Path("/etc/systemd/system") / BOOT_SERVICE_NAME
 
     def disable(self) -> None:
-        if not resolve_binary("systemctl"):
-            raise AsusBattError("systemctl was not found. Boot persistence requires systemd.")
-
-        self._run_systemctl(["disable", BOOT_SERVICE_NAME], check=False)
-        self._remove_service_file()
-        self._run_systemctl(["daemon-reload"])
-
-    def _service_content(self, script: str) -> str:
-        service_script = script.replace("%", "%%")
-        return "\n".join(
-            [
-                "[Unit]",
-                "Description=Reapply ASUS battery charge threshold",
-                "Wants=systemd-udev-settle.service",
-                "After=systemd-udev-settle.service",
-                "After=multi-user.target",
-                "",
-                "[Service]",
-                "Type=oneshot",
-                "TimeoutStartSec=90",
-                f"ExecStart=/bin/sh -lc {shlex.quote(service_script)}",
-                "",
-                "[Install]",
-                "WantedBy=multi-user.target",
-                "",
-            ]
-        )
-
-    def _write_service_file(self, content: str) -> None:
-        service_path = self.service_path
-        service_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            service_path.write_text(content, encoding="utf-8")
-        except PermissionError:
-            self._write_with_sudo(service_path, content)
-        except OSError as exc:
-            if exc.errno not in {errno.EROFS, errno.EACCES, errno.EPERM}:
-                raise
-            self._write_with_sudo(service_path, content)
-
-    def _write_with_sudo(self, path: Path, content: str) -> None:
-        fd, tmp_name = tempfile.mkstemp(prefix="asusbatt-service-", suffix=".tmp")
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            result = run_privileged(["install", "-m", "644", str(tmp_path), str(path)], check=False)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
+        result = run_privileged([self._system_backend(), "disable-boot"], check=False)
         if result.returncode != 0:
-            raise AsusBattError(f"Failed to write {path} with elevated privileges.")
-
-    def _remove_service_file(self) -> None:
-        service_path = self.service_path
-        try:
-            service_path.unlink(missing_ok=True)
-        except PermissionError:
-            result = run_privileged(["rm", "-f", str(service_path)], check=False)
-            if result.returncode != 0:
-                raise AsusBattError(f"Failed to remove {service_path} with elevated privileges.")
-
-    def _run_systemctl(self, args: list[str], check: bool = True) -> None:
-        result = run_privileged(["systemctl", *args], check=False)
-        if check and result.returncode != 0:
-            raise AsusBattError(f"systemctl {' '.join(args)} failed.")
+            raise AsusBattError("Failed to disable automatic reapplication safely.")
 
 
 @dataclass

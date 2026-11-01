@@ -129,17 +129,34 @@ class AppTests(unittest.TestCase):
             manager.write_threshold(80)
         sudo_write.assert_called_once()
 
-    @patch("shutil.which", side_effect=lambda name: "/bin/fake" if name in {"systemctl", "sudo"} else None)
-    @patch("getpass.getpass", return_value="secret")
-    @patch("subprocess.run")
-    def test_enable_boot_persistence_writes_service(self, run_mock, _getpass, _which) -> None:
+    @patch("asusbatt.app.run_privileged")
+    @patch.object(BootPersistence, "_system_backend", return_value="/usr/local/bin/asusbatt")
+    def test_boot_persistence_delegates_without_freezing_temporary_limit(self, _backend, run_mock) -> None:
         run_mock.return_value.returncode = 0
+        self.state_store.save({"default_limit": 80, "mode": "temporary_unlimited", "temporary_until": "2099-01-01T00:00:00+00:00"})
         service_path = self.app.enable_boot_persistence()
-        self.assertEqual(self.temp_path("systemd") / "asusbatt-apply.service", service_path)
-        self.assertTrue(service_path.exists())
-        content = service_path.read_text(encoding="utf-8")
-        self.assertIn("ExecStart=/bin/sh -lc", content)
-        self.assertIn("charge_control_end_threshold", content)
+        self.assertEqual(Path("/etc/systemd/system/asusbatt-apply.service"), service_path)
+        run_mock.assert_called_once_with(["/usr/local/bin/asusbatt", "enable-boot"], check=False)
+        self.assertFalse((self.temp_path("systemd") / "asusbatt-apply.service").exists())
+
+    @patch("asusbatt.app.run_privileged")
+    @patch.object(BootPersistence, "_system_backend", return_value="/usr/local/bin/asusbatt")
+    def test_disable_boot_delegates_safe_temporary_restore(self, _backend, run_mock) -> None:
+        run_mock.return_value.returncode = 0
+        self.app.disable_boot_persistence()
+        run_mock.assert_called_once_with(["/usr/local/bin/asusbatt", "disable-boot"], check=False)
+
+    @patch("asusbatt.app.resolve_binary", return_value="/usr/bin/systemctl")
+    @patch("asusbatt.app.subprocess.run")
+    def test_service_file_alone_does_not_mean_boot_enabled(self, run_mock, _resolve) -> None:
+        run_mock.return_value.returncode = 1
+        self.assertFalse(self.app.boot_persistence.service_enabled())
+
+    @patch("asusbatt.app.Path.stat", side_effect=FileNotFoundError)
+    def test_missing_system_backend_fails_closed(self, _stat) -> None:
+        from asusbatt.app import AsusBattError
+        with self.assertRaisesRegex(AsusBattError, "Install the asusbatt system backend"):
+            self.app.enable_boot_persistence()
 
     def temp_path(self, name: str) -> Path:
         return Path(self.tempdir.name) / name
