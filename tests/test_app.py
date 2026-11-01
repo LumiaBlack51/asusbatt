@@ -7,7 +7,7 @@ from errno import EROFS
 from pathlib import Path
 from unittest.mock import patch
 
-from asusbatt.app import App, BootPersistence, Scheduler, StateStore, ThresholdManager, observed_mode, parse_time
+from asusbatt.app import App, BootPersistence, Scheduler, StateStore, ThresholdManager, observed_mode, parse_time, privileged_command, run_privileged
 
 
 class FakeScheduler(Scheduler):
@@ -160,6 +160,20 @@ class AppTests(unittest.TestCase):
 
     def temp_path(self, name: str) -> Path:
         return Path(self.tempdir.name) / name
+
+    @patch("asusbatt.app.os.geteuid", return_value=1000)
+    @patch("asusbatt.app.resolve_binary", side_effect=lambda name: "/usr/bin/" + name)
+    def test_sudo_authentication_does_not_use_stdin(self, _resolve, _uid) -> None:
+        command, authentication = privileged_command(["at", "now", "+", "1", "hours"])
+        self.assertTrue(authentication)
+        self.assertEqual(["/usr/bin/sudo", "--", "/usr/bin/at", "now", "+", "1", "hours"], command)
+        self.assertNotIn("-S", command)
+
+    @patch("asusbatt.app.privileged_command", return_value=(["sudo", "--", "true"], True))
+    @patch("asusbatt.app.subprocess.run")
+    def test_python_does_not_inject_a_password(self, run_mock, _command) -> None:
+        run_privileged(["true"])
+        run_mock.assert_called_once_with(["sudo", "--", "true"], text=True, check=False)
 
 
 if __name__ == "__main__":

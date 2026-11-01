@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 CONFIG_FILE="/etc/asusbatt.conf"
 STATE_DIR="/var/lib/asusbatt"
 STATE_FILE="$STATE_DIR/state"

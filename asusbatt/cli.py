@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from datetime import UTC
 
-from asusbatt.app import App, AsusBattError, DEFAULT_LIMIT, parse_time
+from asusbatt.app import DEFAULT_LIMIT, parse_time
 from asusbatt import __version__
 
 
@@ -64,74 +64,34 @@ def format_status(result: dict) -> str:
     return "\n".join(lines)
 
 
+def system_backend() -> Path:
+    backend = Path("/usr/local/bin/asusbatt")
+    metadata = backend.stat()
+    if not backend.is_file() or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+        raise OSError("The system backend must be a root-owned file that other users cannot modify.")
+    if not Path("/etc/systemd/system/asusbatt-guard.timer").is_file():
+        raise OSError("The system timer is missing.")
+    return backend
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    # Keep the existing CLI vocabulary while sharing the root-owned saved state.
-    # The system backend also handles resume and persistent temporary deadlines.
-    backend = Path("/usr/local/bin/asusbatt")
-    if backend.is_file() and Path("/etc/systemd/system/asusbatt-guard.timer").is_file():
-        if args.command == "temp" and args.hours <= 0:
-            parser.error("--hours must be greater than zero")
-        commands = {
-            "status": ["status"],
-            "limit": ["default", str(getattr(args, "value", DEFAULT_LIMIT))],
-            "temp": ["temp", f"{getattr(args, 'hours', 24)}h"],
-            "cancel-temp": ["restore"],
-            "off": ["off"],
-            "enable-boot": ["enable-boot"],
-            "disable-boot": ["disable-boot"],
-        }
-        return subprocess.run([str(backend), *commands[args.command]], check=False).returncode
-    app = App.build()
-
+    if args.command == "temp" and args.hours <= 0:
+        parser.error("--hours must be greater than zero")
+    commands = {
+        "status": ["status"],
+        "limit": ["default", str(getattr(args, "value", DEFAULT_LIMIT))],
+        "temp": ["temp", f"{getattr(args, 'hours', 24)}h"],
+        "cancel-temp": ["restore"],
+        "off": ["off"],
+        "enable-boot": ["enable-boot"],
+        "disable-boot": ["disable-boot"],
+    }
     try:
-        if args.command == "status":
-            print(format_status(app.status()))
-            return 0
-
-        if args.command == "limit":
-            result = app.set_limit(args.value)
-            print(
-                f"Normal charge limit set to {result['state']['default_limit']}% "
-                f"for {format_thresholds(result['thresholds'])}."
-            )
-            return 0
-
-        if args.command == "temp":
-            result = app.temp_unlimit(args.hours)
-            print(
-                f"Charge limit disabled for {args.hours}h. "
-                f"It will restore to {result['state']['default_limit']}% at "
-                f"{result['state']['temporary_until']}."
-            )
-            return 0
-
-        if args.command == "cancel-temp":
-            result = app.cancel_temp()
-            print(
-                f"Temporary unlimited mode cancelled. "
-                f"Restored {format_thresholds(result['thresholds'])}."
-            )
-            return 0
-
-        if args.command == "off":
-            result = app.disable_limit()
-            print(f"Charge limit disabled indefinitely for {format_thresholds(result['thresholds'])}.")
-            return 0
-
-        if args.command == "enable-boot":
-            service_path = app.enable_boot_persistence()
-            print(f"Boot persistence enabled with service {service_path}.")
-            return 0
-
-        if args.command == "disable-boot":
-            app.disable_boot_persistence()
-            print("Boot persistence disabled.")
-            return 0
-
-        parser.error(f"Unknown command: {args.command}")
-        return 2
-    except AsusBattError as exc:
-        print(f"Error: {exc}")
-        return 1
+        # All CLI operations share the root-owned backend and restoration state.
+        # Do not silently fall back to a separate user-state scheduler.
+        backend = system_backend()
+        return subprocess.run([str(backend), *commands[args.command]], check=False).returncode
+    except OSError as exc:
+        parser.exit(1, f"System backend unavailable: {exc}\nInstall it with: sudo bash system/install.sh\n")

@@ -20,5 +20,11 @@ after the incident. It adds private locking, safe temporary-mode termination,
 dynamic boot restoration and battery telemetry. Neither version implements an
 independent hardware readback of the ASUS charge limit.
 
+The `v0.2.1` tag is the first publication-ready release. It adds installation
+transaction coverage, normal sudo authentication, a system-backend requirement
+for the CLI and public documentation. It was prepared after both the incident
+and the local 0.2.0 installation; it must not be presented as the incident-time
+revision.
+
 No host configuration, saved battery state, serial numbers, credentials or
 unfiltered system journals are included in the repository.

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import errno
-import getpass
 import json
 import os
 import re
@@ -111,24 +110,18 @@ def privileged_command(command: list[str]) -> tuple[list[str], bool]:
                     flatpak_spawn,
                     "--host",
                     translate_host_path(sudo_path),
-                    "-S",
+                    "--",
                     *executable_command(command, for_host=True),
                 ],
                 True,
             )
-    return ([sudo_path, "-S", *executable_command(command)], True)
+    return ([sudo_path, "--", *executable_command(command)], True)
 
 
 def run_privileged(command: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
-    full_command, needs_password = privileged_command(command)
-    if needs_password:
-        password = getpass.getpass("sudo password: ")
-        return subprocess.run(
-            full_command,
-            input=password + "\n",
-            text=True,
-            check=check,
-        )
+    # Let sudo authenticate through its normal terminal/agent. Never handle a
+    # password here or mix one into a child command's standard input.
+    full_command, _ = privileged_command(command)
     return subprocess.run(full_command, text=True, check=check)
 
 
@@ -377,19 +370,9 @@ class Scheduler:
         threshold_files: list[Path],
     ) -> dict[str, Any]:
         restore_script = build_restore_script(limit, threshold_files) + "\n"
-        full_command, needs_password = privileged_command(["at", "now", "+", str(hours), "hours"])
-        if needs_password:
-            password = getpass.getpass("sudo password: ")
-            result = subprocess.run(
-                full_command,
-                input=password + "\n" + restore_script,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        else:
-            result = subprocess.run(
-                full_command,
+        full_command, _ = privileged_command(["at", "now", "+", str(hours), "hours"])
+        result = subprocess.run(
+            full_command,
             input=restore_script,
             capture_output=True,
             text=True,

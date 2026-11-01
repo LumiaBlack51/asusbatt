@@ -4,15 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "asusbatt"
-version = "0.2.0"
+version = "0.2.1"
 description = "CLI for managing ASUS laptop battery charge thresholds"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
-  { name = "Codex" }
+  { name = "LumiaBlack51" }
 ]
 license = { text = "MIT" }
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/LumiaBlack51/asusbatt"
+Issues = "https://github.com/LumiaBlack51/asusbatt/issues"
 
 [project.scripts]
 asusbatt = "asusbatt.cli:main"
