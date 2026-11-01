@@ -1,0 +1,12 @@
+[Unit]
+Description=Reapply saved ASUS battery charge limit
+After=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/asusbatt reapply
+TimeoutStartSec=25
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

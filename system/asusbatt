@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="/etc/asusbatt.conf"
+STATE_DIR="/var/lib/asusbatt"
+STATE_FILE="$STATE_DIR/state"
+POWER_SUPPLY_DIR="/sys/class/power_supply"
+LOCK_FILE="/run/lock/asusbatt.lock"
+
+msg() { printf '%s\n' "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+validate_limit() {
+  [[ "$1" =~ ^[0-9]{1,3}$ ]] || die "Limit must be 1-100"
+  local value=$((10#$1))
+  (( value >= 1 && value <= 100 )) || die "Limit must be 1-100"
+}
+load_settings() {
+  DEFAULT_LIMIT=80
+  MODE=default
+  LIMIT=""
+  RESTORE_TO=""
+  UNTIL_EPOCH=""
+  local key value
+  if [[ -f "$CONFIG_FILE" ]]; then
+    while IFS='=' read -r key value; do
+      [[ "$key" != DEFAULT_LIMIT ]] || DEFAULT_LIMIT="$value"
+    done < "$CONFIG_FILE"
+  fi
+  validate_limit "$DEFAULT_LIMIT"
+  DEFAULT_LIMIT=$((10#$DEFAULT_LIMIT))
+  if [[ -f "$STATE_FILE" ]]; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        MODE) MODE="$value" ;;
+        LIMIT) LIMIT="$value" ;;
+        RESTORE_TO) RESTORE_TO="$value" ;;
+        UNTIL_EPOCH) UNTIL_EPOCH="$value" ;;
+      esac
+    done < "$STATE_FILE"
+  fi
+  case "$MODE" in default|off|temp) ;; *) die "Invalid saved mode" ;; esac
+  [[ -z "$LIMIT" ]] || validate_limit "$LIMIT"
+  [[ -z "$RESTORE_TO" ]] || validate_limit "$RESTORE_TO"
+  [[ -z "$UNTIL_EPOCH" || "$UNTIL_EPOCH" =~ ^[0-9]{1,12}$ ]] || die "Invalid saved deadline"
+}
+battery_dir() {
+  local bat
+  for bat in "$POWER_SUPPLY_DIR"/BAT*; do
+    if [[ -d "$bat" && -e "$bat/charge_control_end_threshold" ]]; then
+      printf '%s\n' "$bat"
+      return 0
+    fi
+  done
+  return 1
+}
+threshold_file() {
+  local bat
+  bat="$(battery_dir)" || die "No supported BAT* battery found"
+  printf '%s/charge_control_end_threshold\n' "$bat"
+}
+set_threshold() {
+  local limit="$1" target readback
+  validate_limit "$limit"
+  limit=$((10#$limit))
+  target="$(threshold_file)"
+  # ASUS sysfs readback is a driver cache. Re-send the value even if unchanged.
+  printf '%s\n' "$limit" > "$target"
+  readback="$(cat "$target")"
+  [[ "$readback" == "$limit" ]] || die "Threshold write verification failed"
+}
+save_state() {
+  install -d -m 755 "$STATE_DIR"
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")"
+  printf 'MODE=%s\nLIMIT=%s\nRESTORE_TO=%s\nUNTIL_EPOCH=%s\n' \
+    "$MODE" "$LIMIT" "$RESTORE_TO" "$UNTIL_EPOCH" > "$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$STATE_FILE"
+}
+reset_state() { MODE=default; LIMIT=""; RESTORE_TO=""; UNTIL_EPOCH=""; }
+parse_duration() {
+  local us
+  us="$(LC_ALL=C systemd-analyze timespan "$1" 2>/dev/null | sed -n 's/^[[:space:]]*us:[[:space:]]*\([0-9][0-9]*\)$/\1/p')"
+  [[ "$us" =~ ^[0-9]{1,15}$ ]] || die "Could not parse duration: $1"
+  local seconds=$((10#$us / 1000000))
+  (( seconds > 0 )) || die "Duration must be at least one second"
+  printf '%s\n' "$seconds"
+}
+reapply() {
+  local attempt target
+  for (( attempt=0; attempt<10; attempt++ )); do
+    if battery_dir >/dev/null; then break; fi
+    sleep 1
+  done
+  (( attempt < 10 )) || die "Battery threshold unavailable after waiting 10 seconds"
+  case "$MODE" in
+    off) target=100 ;;
+    temp)
+      if [[ -n "$UNTIL_EPOCH" ]] && (( $(date +%s) < 10#$UNTIL_EPOCH )); then
+        target=100
+      else
+        target="${RESTORE_TO:-$DEFAULT_LIMIT}"
+        set_threshold "$target"
+        reset_state
+        LIMIT="$target"
+        save_state
+        return
+      fi
+      ;;
+    default) target="${LIMIT:-$DEFAULT_LIMIT}" ;;
+  esac
+  set_threshold "$target"
+}
+show_status() {
+  local bat
+  bat="$(battery_dir)" || die "No supported BAT* battery found"
+  msg "Battery: $(basename "$bat")"
+  msg "Current battery level: $(cat "$bat/capacity")%"
+  msg "Charge limit (driver readback): $(cat "$bat/charge_control_end_threshold")%"
+  msg "Default charge limit: ${DEFAULT_LIMIT}%"
+  msg "Saved mode: $MODE"
+  [[ -z "$LIMIT" ]] || msg "Saved charge limit: ${LIMIT}%"
+  if [[ "$MODE" == temp ]]; then
+    msg "Temporary override deadline: ${UNTIL_EPOCH:-unset} (Unix time)"
+    msg "Restore to: ${RESTORE_TO:-$DEFAULT_LIMIT}%"
+  fi
+  if systemctl is-active --quiet asusbatt-guard.timer; then
+    msg "Automatic reapply / temporary restore: active (within one minute while awake)"
+  else
+    msg "Automatic reapply / temporary restore: inactive"
+  fi
+  if systemctl is-enabled --quiet asusbatt-apply.service 2>/dev/null; then
+    msg "Boot and resume reapply: enabled"
+  else
+    msg "Boot and resume reapply: disabled"
+  fi
+}
+help_text() {
+  cat <<'EOS'
+asusbatt - ASUS charge limit helper
+Usage: asusbatt status | set N | limit N | default N | temp [duration] | restore | off | enable-boot | disable-boot
+set/limit N   Apply and remember N (1-100).
+default N     Set the default and apply N.
+temp 24h      Charge up to 100% temporarily, then restore the default.
+restore       Restore the default now.
+off           Keep charging unrestricted until changed.
+enable-boot   Enable boot/resume and once-per-minute reapplication.
+disable-boot  Disable automatic reapplication.
+Temporary deadlines use wall-clock time, including time spent asleep or powered off.
+If a deadline passes while asleep/off, the limit is restored on the next resume/boot.
+EOS
+}
+main() {
+  local cmd="${1:-status}"
+  case "$cmd" in
+    help|-h|--help) help_text; return ;;
+    status) load_settings; show_status; return ;;
+    set|limit|default|temp|restore|off|enable-boot|disable-boot|reapply-on-boot|reapply) ;;
+    *) die "Unknown command: $cmd" ;;
+  esac
+  if (( EUID != 0 )); then exec sudo -- "$0" "$@"; fi
+  umask 022
+  exec 9> "$LOCK_FILE"
+  flock -w 10 9 || die "Another asusbatt operation is still running"
+  load_settings
+  case "$cmd" in
+    set|limit|default)
+      [[ $# == 2 ]] || die "Usage: asusbatt $cmd <1-100>"
+      validate_limit "$2"
+      local value=$((10#$2))
+      set_threshold "$value"
+      if [[ "$cmd" == default ]]; then
+        local tmp
+        tmp="$(mktemp "${CONFIG_FILE}.XXXXXX")"
+        printf 'DEFAULT_LIMIT=%s\n' "$value" > "$tmp"
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$CONFIG_FILE"
+      fi
+      reset_state; LIMIT="$value"; save_state
+      msg "Charge limit applied and saved: ${value}%"
+      ;;
+    restore)
+      set_threshold "$DEFAULT_LIMIT"
+      reset_state; save_state
+      msg "Restored default charge limit: ${DEFAULT_LIMIT}%"
+      ;;
+    off)
+      set_threshold 100
+      reset_state; MODE=off; save_state
+      msg "Charge limit disabled (100%)."
+      ;;
+    temp)
+      local seconds
+      seconds="$(parse_duration "${2:-24h}")"
+      systemctl is-active --quiet asusbatt-guard.timer || die "Enable automatic restore first: asusbatt enable-boot"
+      MODE=temp; LIMIT=""; RESTORE_TO="$DEFAULT_LIMIT"; UNTIL_EPOCH=$(( $(date +%s) + seconds ))
+      # Save the restoration deadline before allowing unrestricted charging.
+      save_state
+      set_threshold 100
+      msg "Temporary unrestricted charging enabled; restores to ${RESTORE_TO}% within one minute of the deadline while awake."
+      ;;
+    reapply-on-boot|reapply) reapply ;;
+    enable-boot)
+      flock -u 9
+      systemctl daemon-reload
+      systemctl enable --now asusbatt-apply.service asusbatt-guard.timer
+      ;;
+    disable-boot)
+      flock -u 9
+      systemctl disable --now asusbatt-guard.timer
+      systemctl disable asusbatt-apply.service
+      ;;
+  esac
+}
+main "$@"

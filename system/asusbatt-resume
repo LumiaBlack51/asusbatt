@@ -1,0 +1,5 @@
+#!/bin/sh
+# Queue after resume, without waiting for a service or the user session.
+if [ "$1" = post ] && /usr/bin/systemctl is-enabled --quiet asusbatt-apply.service; then
+    /usr/bin/systemctl --no-block start asusbatt-apply.service
+fi
