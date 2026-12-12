@@ -4,7 +4,7 @@ set -euo pipefail
 SOURCE_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 /bin/bash -n "$SOURCE_DIR/asusbatt"
-[[ "$(/bin/bash "$SOURCE_DIR/asusbatt" --version)" == 0.2.1 ]]
+[[ "$(/bin/bash "$SOURCE_DIR/asusbatt" --version)" == 0.2.2 ]]
 for name in asusbatt-apply.service asusbatt-guard.timer asusbatt-resume; do
   [[ -f "$SOURCE_DIR/$name" ]] || { printf 'Missing install file: %s\n' "$name" >&2; exit 1; }
 done

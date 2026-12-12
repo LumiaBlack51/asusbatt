@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.2.2"
 CONFIG_FILE="/etc/asusbatt.conf"
 STATE_DIR="/var/lib/asusbatt"
 STATE_FILE="$STATE_DIR/state"
@@ -9,6 +9,7 @@ HEALTH_FILE="$STATE_DIR/health"
 POWER_SUPPLY_DIR="/sys/class/power_supply"
 RUNTIME_DIR="/run/asusbatt"
 LOCK_FILE="$RUNTIME_DIR/lock"
+AUTOMATION_LOCK="$RUNTIME_DIR/automation.lock"
 
 msg() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -124,7 +125,7 @@ over_limit_charging() {
   fi
 }
 record_health() {
-  local target="$1" now previous=0 since=0 count=0 key value tmp
+  local target="$1" now previous=0 since=0 count=0 last_counted=0 key value tmp
   now="$(date +%s)"
   if [[ -f "$HEALTH_FILE" ]]; then
     while IFS='=' read -r key value || [[ -n "$key" ]]; do
@@ -133,26 +134,31 @@ record_health() {
         SAMPLE_EPOCH) previous=$((10#$value)) ;;
         OVER_LIMIT_SINCE) since=$((10#$value)) ;;
         OVER_LIMIT_COUNT) count=$((10#$value)) ;;
+        OVER_LIMIT_LAST_COUNTED) last_counted=$((10#$value)) ;;
       esac
     done < "$HEALTH_FILE"
   fi
   read_sample
   if over_limit_charging "$target"; then
-    if (( since == 0 || previous > now || now - previous > 180 )); then
-      since="$now"; count=1
-    elif (( now - previous >= 30 )); then
-      count=$((count + 1))
+    # Older health files only timestamped the first counted observation.
+    if (( last_counted == 0 )); then last_counted=$((count == 1 ? since : previous)); fi
+    # Every observation maintains continuity. Only counted ones start a new interval.
+    if (( count == 0 || previous > now || now - previous > 180 )); then
+      since="$now"; last_counted="$now"; count=1
+    elif (( now - last_counted >= 30 )); then
+      last_counted="$now"; count=$((count + 1))
     fi
     if (( count >= 2 && now - since >= 30 )); then
       printf 'WARNING: Battery is still charging above the requested %s%% limit (level=%s%%, power=%s uW). Firmware enforcement is not verified.\n' \
         "$target" "$SAMPLE_CAPACITY" "$SAMPLE_POWER" >&2
     fi
   else
-    since=0; count=0
+    since=0; last_counted=0; count=0
   fi
   install -d -m 755 "$STATE_DIR"
   tmp="$(mktemp "$STATE_DIR/.health.XXXXXX")"
-  printf 'SAMPLE_EPOCH=%s\nOVER_LIMIT_SINCE=%s\nOVER_LIMIT_COUNT=%s\n' "$now" "$since" "$count" > "$tmp"
+  printf 'SAMPLE_EPOCH=%s\nOVER_LIMIT_SINCE=%s\nOVER_LIMIT_COUNT=%s\nOVER_LIMIT_LAST_COUNTED=%s\n' \
+    "$now" "$since" "$count" "$last_counted" > "$tmp"
   chmod 644 "$tmp"
   mv -f "$tmp" "$HEALTH_FILE"
   msg "Battery sample: requested=$target cache=$SAMPLE_CACHE capacity=$SAMPLE_CAPACITY status=$SAMPLE_STATUS online=$SAMPLE_ONLINE power_uW=$SAMPLE_POWER energy_uWh=$SAMPLE_ENERGY full_uWh=$SAMPLE_FULL voltage_uV=$SAMPLE_VOLTAGE"
@@ -258,6 +264,15 @@ main() {
   if (( EUID != 0 )); then exec sudo -- "$0" "$@"; fi
   umask 077
   install -d -m 700 -o root -g root "$RUNTIME_DIR"
+  # Take the automation lock first and keep it until exit, including while
+  # systemctl runs. Its oneshot needs only the state lock, released below.
+  case "$cmd" in
+    temp|enable-boot|disable-boot)
+      exec 8>> "$AUTOMATION_LOCK"
+      chmod 600 "$AUTOMATION_LOCK"
+      flock -w 10 8 || die "Another asusbatt operation is still running"
+      ;;
+  esac
   exec 9>> "$LOCK_FILE"
   chmod 600 "$LOCK_FILE"
   flock -w 10 9 || die "Another asusbatt operation is still running"

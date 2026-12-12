@@ -39,6 +39,13 @@ class SystemBackendTests(unittest.TestCase):
         bindir.mkdir()
         (bindir / "systemctl").write_text('''#!/bin/sh
 printf '%s threshold=%s\\n' "$*" "$(cat "$ASUSBATT_TEST_THRESHOLD" 2>/dev/null)" >> "$ASUSBATT_TEST_LOG"
+[ "$*" != "$ASUSBATT_TEST_FAIL" ] || exit 42
+if [ -n "$ASUSBATT_TEST_CONTENDER" ] && [ "$2" = "--now" ]; then
+  # Try to enter temp while the guard still appears active. On enable,
+  # systemd also waits synchronously for the oneshot to finish.
+  /bin/bash "$ASUSBATT_TEST_CONTENDER" temp 1h
+  if [ "$1" = enable ]; then exec /bin/bash "$ASUSBATT_TEST_CONTENDER" reapply; fi
+fi
 case "$1" in
   is-active|is-enabled) [ ! -e "$ASUSBATT_TEST_DISABLED" ]; exit $? ;;
   show) printf '%s\\n' "${ASUSBATT_TEST_RESULT:-success}" ;;
@@ -92,6 +99,45 @@ if [ "$1" = '+%s' ]; then printf '%s\\n' "$ASUSBATT_TEST_EPOCH"; else exec /usr/
         self.assertFalse(self.disabled.exists())
         self.assertIn("MODE=temp", self.state.read_text())
 
+    def test_temp_cannot_race_service_changes_but_oneshot_can_reapply(self) -> None:
+        # Use real competing processes and flock, with no wait for a held
+        # lock since the service manager is waiting for this very process.
+        contender = self.root / "contender"
+        contender.write_text(self.script.read_text().replace("flock -w 10", "flock -n"))
+        self.env["ASUSBATT_TEST_CONTENDER"] = str(contender)
+        self.run_backend("set", "70")
+        for command in ("enable-boot", "disable-boot"):
+            with self.subTest(command=command):
+                result = self.run_backend(command)
+                self.assertEqual("70", self.threshold.read_text().strip())
+                self.assertIn("MODE=default", self.state.read_text())
+                self.assertIn("Another asusbatt operation", result.stderr)
+                if command == "enable-boot":
+                    self.assertIn("Battery sample: requested=70", result.stdout)
+        self.assertTrue(self.disabled.exists())
+        refused = self.run_backend("temp", "1h", check=False)
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("Enable automatic restore first", refused.stderr)
+        self.assertEqual("70", self.threshold.read_text().strip())
+
+    def test_failed_service_changes_report_failure_and_release_locks(self) -> None:
+        self.run_backend("set", "70")
+        self.run_backend("temp", "1h")
+        for command, failure in (
+            ("disable-boot", "disable --now asusbatt-guard.timer"),
+            ("enable-boot", "enable --now asusbatt-apply.service asusbatt-guard.timer"),
+            ("disable-boot", "disable asusbatt-apply.service"),
+        ):
+            with self.subTest(failure=failure):
+                self.env["ASUSBATT_TEST_FAIL"] = failure
+                result = self.run_backend(command, check=False)
+                self.assertEqual(42, result.returncode)
+                self.assertEqual("70", self.threshold.read_text().strip())
+                self.assertIn("MODE=default", self.state.read_text())
+        self.assertTrue(self.disabled.exists())
+        del self.env["ASUSBATT_TEST_FAIL"]
+        self.run_backend("disable-boot")
+
     def test_expired_temp_restores_saved_limit_on_reapply(self) -> None:
         self.run_backend("set", "70")
         self.run_backend("temp", "1h")
@@ -118,6 +164,37 @@ if [ "$1" = '+%s' ]; then printf '%s\\n' "$ASUSBATT_TEST_EPOCH"; else exec /usr/
         self.assertNotIn("WARNING", again.stderr)
         self.assertIn("OVER_LIMIT_COUNT=1", (self.state_dir / "health").read_text())
 
+    def test_frequent_observations_do_not_delay_sustained_warning(self) -> None:
+        (self.battery / "capacity").write_text("90\n")
+        for offset, count in ((0, 1), (20, 1), (29, 1), (30, 2), (40, 2), (60, 3)):
+            with self.subTest(offset=offset):
+                self.env["ASUSBATT_TEST_EPOCH"] = str(2000000000 + offset)
+                result = self.run_backend("reapply")
+                self.assertEqual(count >= 2, "still charging above" in result.stderr)
+                self.assertIn(f"OVER_LIMIT_COUNT={count}\n", (self.state_dir / "health").read_text())
+
+    def test_gaps_clock_reversals_and_stopped_charging_restart_observation(self) -> None:
+        (self.battery / "capacity").write_text("90\n")
+        for offset, status, warning in (
+            (0, "Charging", False), (180, "Charging", True),
+            (361, "Charging", False), (381, "Charging", False),
+            (370, "Charging", False), (391, "Charging", False),
+            (400, "Charging", True), (410, "Not charging", False),
+            (450, "Charging", False),
+        ):
+            with self.subTest(offset=offset):
+                (self.battery / "status").write_text(status + "\n")
+                self.env["ASUSBATT_TEST_EPOCH"] = str(2000000000 + offset)
+                self.assertEqual(warning, "still charging above" in self.run_backend("reapply").stderr)
+
+    def test_upgrading_preserves_first_qualifying_observation(self) -> None:
+        (self.battery / "capacity").write_text("90\n")
+        health = self.state_dir / "health"
+        health.write_text("SAMPLE_EPOCH=2000000020\nOVER_LIMIT_SINCE=2000000000\nOVER_LIMIT_COUNT=1\n")
+        self.env["ASUSBATT_TEST_EPOCH"] = "2000000030"
+        self.assertIn("still charging above", self.run_backend("reapply").stderr)
+        self.assertIn("OVER_LIMIT_LAST_COUNTED=2000000030\n", health.read_text())
+
     def test_above_limit_but_stopped_is_not_reported_as_charging(self) -> None:
         (self.battery / "capacity").write_text("100\n")
         (self.battery / "status").write_text("Not charging\n")
@@ -136,9 +213,10 @@ if [ "$1" = '+%s' ]; then printf '%s\\n' "$ASUSBATT_TEST_EPOCH"; else exec /usr/
         self.assertIn("Last automatic apply result: timeout", output)
 
     def test_lock_directory_and_file_are_private(self) -> None:
-        self.run_backend("reapply")
+        self.run_backend("temp", "1h")
         self.assertEqual(0o700, self.runtime.stat().st_mode & 0o777)
         self.assertEqual(0o600, (self.runtime / "lock").stat().st_mode & 0o777)
+        self.assertEqual(0o600, (self.runtime / "automation.lock").stat().st_mode & 0o777)
 
     def test_config_last_line_without_newline_is_read(self) -> None:
         self.config.write_text("DEFAULT_LIMIT=70")

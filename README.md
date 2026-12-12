@@ -76,6 +76,8 @@ activated. Mutating commands let `sudo` request authentication normally.
 - `off` requests 100% until changed.
 - `disable-boot` first ends any temporary override and restores its target, then
   stops automatic reapplication. It aborts if that restoration write fails.
+  Concurrent `temp` requests wait for the switch to finish or time out. Once
+  the guard stops, a new temporary request requires `enable-boot` first.
 
 Settings are stored in root-owned `/etc/asusbatt.conf` and
 `/var/lib/asusbatt/state`. Locking uses root-only `/run/asusbatt/`.
@@ -91,8 +93,11 @@ Automatic applies record the requested limit, driver cache, percentage, status,
 AC presence, power, energy, full-charge estimate and voltage. Warnings are
 written to the journal after two qualifying observations at least 30 seconds
 apart: the reported level is more than two percentage points above the target,
-status is `Charging`, and reported power is at least 1 W when available. Status
-also shows the most recent systemd apply result and current suspicious charging.
+status is `Charging`, and reported power is at least 1 W when available.
+Extra qualifying observations within 30 seconds do not delay the warning.
+A nonqualifying sample, a gap over 180 seconds or a backward clock change
+restarts the observation period. Status also shows the most recent systemd
+apply result and current suspicious charging.
 These checks depend on firmware-reported data and can miss inconsistent status
 reports. Being above the target while stopped is not treated as ongoing charging;
 a charge limit does not actively discharge the battery.

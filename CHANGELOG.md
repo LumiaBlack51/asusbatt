@@ -1,5 +1,12 @@
 # Changes
 
+## 0.2.2
+
+- Serialize temporary overrides with changes to boot and timer automation.
+  The boot service can still reapply the saved limit during startup.
+- Count qualifying observations at least 30 seconds apart even when additional
+  samples arrive between them. Preserve observation history across upgrades.
+
 ## 0.2.1 — public release
 
 - Add MIT licensing, source provenance, installation documentation and CI.

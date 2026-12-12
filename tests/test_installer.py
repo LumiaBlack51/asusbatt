@@ -97,7 +97,7 @@ raise SystemExit(code)
 
     def test_fresh_install_handles_missing_units_and_enables_guard(self) -> None:
         result = self.run_install()
-        self.assertIn("Installed asusbatt 0.2.1", result.stdout)
+        self.assertIn("Installed asusbatt 0.2.2", result.stdout)
         self.assertTrue(self.installed.is_file())
         state = self.manager_state()
         self.assertIn("asusbatt-guard.timer", state["enabled"])
